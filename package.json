@@ -1,0 +1,9 @@
+{
+  "name": "sandbox-multiplayer",
+  "version": "2.0.0",
+  "private": true,
+  "description": "SandBox multiplayer room relay",
+  "scripts": { "start": "node SandBox_server.js" },
+  "engines": { "node": ">=18" },
+  "license": "UNLICENSED"
+}
