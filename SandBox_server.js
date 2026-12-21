@@ -7,19 +7,36 @@ const crypto = require('node:crypto');
 const {TextDecoder} = require('node:util');
 const PORT = Number(process.env.PORT || 8765);
 const HOST = process.env.HOST || '0.0.0.0';
-const HTML = path.join(__dirname,'SandBox_v2.0.html');
+const HTML = path.join(__dirname,'SandBox_v3.0.html');
 const MAX_MESSAGE=8192, MAX_CLIENTS=100, MAX_ROOMS=32, MAX_ROOM=12;
 const PALETTE = new Set(['#858585','#508fc6','#71bfa3','#cf767b','#cbb381','#987fca']);
 const rooms = new Map(), clients = new Set();
+const cosmetics={grey:'#858585',ocean:'#508fc6',mint:'#71bfa3',rose:'#cf767b',sand:'#cbb381',violet:'#987fca'};
+const phrases=new Set(['Hello!','Nice jump!','Follow me','Try the seesaw','Try the trampoline','Try the wheel','Let’s test the ball','Thanks!','Great job!','Goodbye!']);
+const profiles=new Map(),byId=new Map();
+const profileFile=process.env.SANDBOX_DATA_DIR?path.join(process.env.SANDBOX_DATA_DIR,'profiles.json'):null;
+if(profileFile){try{fs.mkdirSync(path.dirname(profileFile),{recursive:true});const data=JSON.parse(fs.readFileSync(profileFile,'utf8'));for(const [key,p] of Object.entries(data)){if(/^[a-f0-9]{64}$/.test(key)&&p&&typeof p.id==='string'&&Array.isArray(p.owned)&&Array.isArray(p.friends)){p.requests=[];profiles.set(key,p);byId.set(p.id,p);}}}catch(e){if(e.code!=='ENOENT')throw e;}}
+function saveProfiles(){if(!profileFile)return;try{const tmp=profileFile+'.tmp';fs.writeFileSync(tmp,JSON.stringify(Object.fromEntries(profiles)),{mode:0o600});fs.renameSync(tmp,profileFile);}catch(e){console.error('Profile save failed:',e.message);}}
+function loadProfile(token){if(typeof token!=='string'||!(/^[a-f0-9]{64}$/.test(token)))return null;const hash=crypto.createHash('sha256').update(token).digest('hex');let p=profiles.get(hash);if(!p){if(profiles.size>=2000)return null;const id=crypto.randomBytes(9).toString('hex');p={id,name:'Player '+id.slice(0,6).toUpperCase(),owned:['grey'],equipped:'grey',friends:[],requests:[]};profiles.set(hash,p);byId.set(id,p);saveProfiles();}return p;}
+function publicProfile(p){return {id:p.id,name:p.name};}
+function pushProfile(p){if(!p)return;const contacts=ids=>ids.map(id=>byId.get(id)).filter(Boolean).map(publicProfile);for(const c of clients)if(c.profile===p)send(c,{type:'profile',...publicProfile(p),owned:p.owned,equipped:p.equipped,friends:contacts(p.friends),requests:contacts(p.requests)});}
+function presentInRoom(c,p){return [...(rooms.get(c.room)||[])].some(x=>x.profile===p);}
+function friendAction(c,msg){const p=c.profile,t=byId.get(msg.id);if(!p||!t||p===t)return;const notice=message=>send(c,{type:'notice',message});switch(msg.action){
+case 'request':if(!presentInRoom(c,t))return notice('Player is no longer in your room.');if(p.friends.includes(t.id))return;if(t.requests.includes(p.id))return notice('Request already sent.');if(t.requests.length>=30||p.friends.length>=100||t.friends.length>=100)return notice('Friend list or request limit reached.');t.requests.push(p.id);pushProfile(t);notice('Friend request sent.');break;
+case 'accept':if(!p.requests.includes(t.id)||p.friends.length>=100||t.friends.length>=100)return;p.requests=p.requests.filter(id=>id!==t.id);t.requests=t.requests.filter(id=>id!==p.id);if(!p.friends.includes(t.id))p.friends.push(t.id);if(!t.friends.includes(p.id))t.friends.push(p.id);saveProfiles();pushProfile(p);pushProfile(t);break;
+case 'decline':p.requests=p.requests.filter(id=>id!==t.id);pushProfile(p);break;
+case 'remove':p.friends=p.friends.filter(id=>id!==t.id);t.friends=t.friends.filter(id=>id!==p.id);saveProfiles();pushProfile(p);pushProfile(t);break;
+}}
+
 const utf8 = new TextDecoder('utf-8',{fatal:true});
 const server = http.createServer((req,res)=>{
   let pathname;try{pathname=new URL(req.url,'http://localhost').pathname;}catch{res.writeHead(400);return res.end('Bad request');}
   res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');
   if(req.method!=='GET'&&req.method!=='HEAD'){res.writeHead(405);return res.end('Method not allowed');}
   if(pathname==='/health'){res.writeHead(200,{'Content-Type':'text/plain; charset=utf-8'});return res.end(req.method==='HEAD'?undefined:'OK');}
-  if(pathname==='/'||pathname==='/SandBox_v2.0.html'){
+  if(pathname==='/'||pathname==='/SandBox_v3.0.html'||pathname==='/SandBox_v2.0.html'){
     fs.readFile(HTML,(err,data)=>{
-      if(err){res.writeHead(404);return res.end('Put SandBox_v2.0.html beside the server.');}
+      if(err){res.writeHead(404);return res.end('Put SandBox_v3.0.html beside the server.');}
       res.writeHead(200,{'Content-Type':'text/html; charset=utf-8','Content-Length':data.length});
       res.end(req.method==='HEAD'?undefined:data);
     });return;
@@ -69,11 +86,20 @@ function textMessage(client,payload){
     let room=rooms.get(msg.room);if(!room){room=new Set();rooms.set(msg.room,room);}
     if(room.size>=MAX_ROOM)return reject(client,'Room is full (12 players).');
     client.room=msg.room;room.add(client);clearTimeout(client.joinTimer);
-    return send(client,{type:'welcome',id:client.id,count:room.size});
+    client.profile=loadProfile(msg.token);
+    send(client,{type:'welcome',id:client.id,count:room.size});if(client.profile)pushProfile(client.profile);return;
   }
-  if(msg.type!=='state')return;
+  if(msg.type!=='state'){
+    if(msg.type==='leave_game'){client.state=null;return;}
+    if(!client.profile)return;
+    const now=Date.now();if(now-(client.lastAction||0)<300)return;client.lastAction=now;
+    if(msg.type==='cosmetic'&&typeof msg.id==='string'&&Object.hasOwn(cosmetics,msg.id)){const p=client.profile;if(!p.owned.includes(msg.id))p.owned.push(msg.id);p.equipped=msg.id;saveProfiles();pushProfile(p);}
+    else if(msg.type==='friend'&&typeof msg.id==='string')friendAction(client,msg);
+    else if(msg.type==='chat'&&phrases.has(msg.text)&&now-(client.lastChat||0)>=1500){client.lastChat=now;for(const member of rooms.get(client.room)||[])send(member,{type:'chat',name:client.profile.name,text:msg.text});}
+    return;
+  }
   const now=Date.now();if(now-client.lastState<35)return;client.lastState=now;
-  try{client.state=validState(msg,client.id);}catch{}
+  try{client.state=validState(msg,client.id);if(client.profile)client.state.color=cosmetics[client.profile.equipped]||cosmetics.grey;}catch{}
 }
 function parse(client,chunk){
   if(client.closed)return;
@@ -124,7 +150,7 @@ server.on('upgrade',(req,socket,head)=>{
 });
 const ticker=setInterval(()=>{
   for(const room of rooms.values()){
-    const packet=frame(1,JSON.stringify({type:'snapshot',count:room.size,players:[...room].map(c=>c.state).filter(Boolean)}));
+    const packet=frame(1,JSON.stringify({type:'snapshot',count:room.size,roster:[...new Map([...room].filter(c=>c.profile).map(c=>[c.profile.id,publicProfile(c.profile)])).values()],players:[...room].map(c=>c.state).filter(Boolean)}));
     for(const c of room){if(c.closed||c.socket.destroyed)continue;if(c.socket.writableLength>65536){close(c,1008,'Slow connection');continue;}c.socket.write(packet);}
   }
 },1000/15);
